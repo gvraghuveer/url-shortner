@@ -3,6 +3,7 @@ const express = require("express");
 const env = process.env;
 const PORT = env.PORT || 3000;
 const { Pool } = require("pg");
+const { createClient } = require("redis");
 
 const app = express();
 
@@ -14,6 +15,17 @@ const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
   ssl: { rejectUnauthorized: false },
 });
+
+const redisClient = createClient({
+  url: process.env.REDIS_URL,
+});
+
+redisClient.on("error", (err) => console.error("[REDIS ERROR]", err));
+
+(async () => {
+  await redisClient.connect();
+  console.log("Connected to Redis!");
+})();
 
 function genSlug(length = 6) {
   const chars =
@@ -73,7 +85,16 @@ app.post("/shorten", async (req, res) => {
 
 app.get("/:slug", async (req, res) => {
   const { slug } = req.params;
+  const cacheKey = `slug:${slug}`;
   try {
+    const cachedUrl = await redisClient.get(cacheKey);
+    if(cachedUrl){
+      console.log(`[CACHE HIT] ${slug} -> ${cachedUrl}`);
+      return res.redirect(302, cachedUrl);
+    }
+
+    console.log(`[CACHE MISS] Checking Postgres for ${slug}...`);
+
     const result = await pool.query(
       "SELECT long_url FROM urls WHERE slug = $1",
       [slug],
@@ -84,12 +105,14 @@ app.get("/:slug", async (req, res) => {
     }
 
     const originalUrl = result.rows[0].long_url;
+    await redisClient.setEx(cacheKey, 86400, originalUrl);
+
     console.log(`[DB REDIRECT] ${slug} -> ${originalUrl}`);
 
     res.redirect(302, originalUrl);
   } catch (error) {
-    console.error("[DB ERROR]", error);
-    res.status(500).json({ error: "Database error" });
+    console.error("[ERROR]", error);
+    res.status(500).json({ error: "Server error" });
   }
 });
 
