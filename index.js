@@ -27,36 +27,70 @@ function genSlug(length = 6) {
   return slug;
 }
 
-app.post("/shorten", (req, res) => {
+app.post("/shorten", async (req, res) => {
   const { url } = req.body;
 
   if (!url || !url.startsWith("http")) {
     return res.status(400).json({ error: "Please provide a valid URL!" });
   }
 
-  const slug = genSlug();
-  urlDatabase[slug] = url;
+  let attempts = 0;
 
-  console.log(`[SAVED] ${slug} -> ${url}`);
+  while (attempts < 5) {
+    const slug = genSlug();
+    try {
+      const result = await pool.query(
+        "INSERT INTO urls (slug, long_url) VALUES ($1, $2) RETURNING slug, long_url, created_at",
+        [slug, url],
+      );
 
-  res.status(201).json({
-    slug,
-    shortUrl: `http://localhost:${PORT}/${slug}`,
-    originalUrl: url,
-  });
-});
+      const saved = result.rows[0];
+      console.log(`[DB SAVED] ${saved.slug} -> ${saved.long_url}`);
 
-app.get("/:slug", (req, res) => {
-  const { slug } = req.params;
-  const originalUrl = urlDatabase[slug];
+      return res.status(201).json({
+        slug: saved.slug,
+        shortUrl: `http://localhost:${PORT}/${saved.slug}`,
+        originalUrl: saved.long_url,
+      });
+    } catch (error) {
+      if (error.code === "23505") {
+        attempts++;
+        console.warn(
+          `[WARN] Slug ${slug} already existing, retrying (${attempts}/5)...`,
+        );
+        continue;
+      }
 
-  if (!originalUrl) {
-    res.status(404).json({ error: "Short link not found!" });
+      console.error("[DB ERROR]", error);
+      return res.status(500).json({ error: "Database error" });
+    }
   }
 
-  console.log(`[REDIRECT] ${slug} -> ${originalUrl}`);
+  res
+    .status(500)
+    .json({ error: "Failed to generate a unique slug. Try again." });
+});
 
-  res.redirect(302, originalUrl);
+app.get("/:slug", async (req, res) => {
+  const { slug } = req.params;
+  try {
+    const result = await pool.query(
+      "SELECT long_url FROM urls WHERE slug = $1",
+      [slug],
+    );
+
+    if (result.rows.length === 0) {
+      return res.status(404).json({ error: "Short link not found!" });
+    }
+
+    const originalUrl = result.rows[0].long_url;
+    console.log(`[DB REDIRECT] ${slug} -> ${originalUrl}`);
+
+    res.redirect(302, originalUrl);
+  } catch (error) {
+    console.error("[DB ERROR]", error);
+    res.status(500).json({ error: "Database error" });
+  }
 });
 
 app.listen(PORT, () => {
